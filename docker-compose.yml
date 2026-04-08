@@ -1,0 +1,18 @@
+version: '3.9'
+
+services:
+  chat:
+    build: .
+    container_name: anon-term-chat
+    restart: unless-stopped       # auto-restart if it crashes
+    ports:
+      - "8000:8000"               # HOST_PORT:CONTAINER_PORT
+    environment:
+      PORT: 8000
+      LOG_REQUESTS: "false"       # set to "true" for debug logging
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s

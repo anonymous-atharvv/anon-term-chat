@@ -1,55 +1,31 @@
-// State management
+// ── State ──────────────────────────────────────────────────
 let state = 'SET_USERNAME'; // SET_USERNAME -> SET_ROOM -> CHAT
 let username = '';
-let room = '';
+let room     = '';
 let lastMessageId = 0;
-let pollInterval = null;
+let pollTimer     = null;
+let consecutiveErrors = 0;
+const MAX_ERRORS = 5;       // after this many fails, warn user
+const POLL_INTERVAL = 1000; // ms between polls
 
-const outputDiv = document.getElementById('output');
+const outputDiv  = document.getElementById('output');
 const inputField = document.getElementById('cmd-input');
 const promptSpan = document.getElementById('prompt');
 
-// Helper to write lines to terminal
+// ── Terminal helpers ────────────────────────────────────────
 function writeLine(text, className = '') {
     const div = document.createElement('div');
     div.classList.add('line');
     if (className) div.classList.add(className);
-
-    // Allow HTML for color logic if needed, but textContent is safer for user input
-    // We'll construct innerHTML manually for timestamp coloring
-    // OR just use textContent and classes.
-
-    // For this simple app, let's use innerHTML carefully or structured elements
-    // The previous code used templates.
     div.innerHTML = text;
-
     outputDiv.appendChild(div);
     outputDiv.scrollTop = outputDiv.scrollHeight;
 }
 
-// Polling logic
-async function startPolling() {
-    if (pollInterval) clearInterval(pollInterval);
-    pollInterval = setInterval(async () => {
-        try {
-            const res = await fetch(`/api/poll?room=${encodeURIComponent(room)}&since_id=${lastMessageId}`);
-            if (res.ok) {
-                const messages = await res.json();
-                messages.forEach(msg => {
-                    if (msg.id > lastMessageId) {
-                        lastMessageId = msg.id;
-                        renderMessage(msg);
-                    }
-                });
-            }
-        } catch (e) {
-            console.error("Poll error", e);
-        }
-    }, 1000); // Poll every 1 second
-}
-
 function renderMessage(data) {
     const msgDiv = document.createElement('div');
+    msgDiv.classList.add('line');
+
     if (data.type === 'system') {
         msgDiv.classList.add('system-msg');
         msgDiv.textContent = `[SYSTEM] ${data.text}`;
@@ -58,91 +34,139 @@ function renderMessage(data) {
 
         const timeSpan = document.createElement('span');
         timeSpan.classList.add('timestamp');
-        timeSpan.textContent = `[${data.timestamp}]`;
+        timeSpan.textContent = `[${data.timestamp}] `;
 
         const userSpan = document.createElement('span');
         userSpan.classList.add('username');
-        userSpan.textContent = `<${data.username}>`;
+        userSpan.textContent = `<${data.username}> `;
 
         const textSpan = document.createElement('span');
-        textSpan.textContent = ` ${data.text}`;
+        textSpan.textContent = data.text;
 
         msgDiv.appendChild(timeSpan);
         msgDiv.appendChild(userSpan);
         msgDiv.appendChild(textSpan);
     }
 
-    // Use writeLine wrapper or append directly
-    // writeLine uses innerHTML if we pass string, or we can just append if we modify writeLine
-    // Let's modify writeLine to accept an element OR string
-    // But for minimal changes, let's just use writeLine for layout and append manually
-    // easier: just append to outputDiv directly here as writeLine does a bit more.
-    // Actually writeLine adds .line class. Let's replicate that.
-    msgDiv.classList.add('line');
     outputDiv.appendChild(msgDiv);
     outputDiv.scrollTop = outputDiv.scrollHeight;
 }
 
-// Input handling
+// ── Polling — FIX #4: proper reconnect logic ────────────────
+function startPolling() {
+    if (pollTimer) clearTimeout(pollTimer);
+    schedulePoll();
+}
+
+function stopPolling() {
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+}
+
+function schedulePoll() {
+    // If too many errors in a row, back off to 5 seconds
+    const delay = consecutiveErrors >= MAX_ERRORS ? 5000 : POLL_INTERVAL;
+    pollTimer = setTimeout(doPoll, delay);
+}
+
+async function doPoll() {
+    try {
+        const url = `/api/poll?room=${encodeURIComponent(room)}&since_id=${lastMessageId}`;
+        const res = await fetch(url, { signal: AbortSignal.timeout(5000) }); // 5s timeout
+
+        if (res.ok) {
+            const messages = await res.json();
+
+            // If we had errors before, announce recovery
+            if (consecutiveErrors >= MAX_ERRORS) {
+                writeLine('[CONNECTION RESTORED]', 'system-msg');
+            }
+            consecutiveErrors = 0;
+
+            messages.forEach(msg => {
+                if (msg.id > lastMessageId) {
+                    lastMessageId = msg.id;
+                    renderMessage(msg);
+                }
+            });
+        } else {
+            handlePollError(`Server returned ${res.status}`);
+        }
+    } catch (err) {
+        handlePollError(err.message);
+    }
+
+    // Always reschedule — never silently stop
+    if (pollTimer !== null) schedulePoll();
+}
+
+function handlePollError(reason) {
+    consecutiveErrors++;
+    if (consecutiveErrors === MAX_ERRORS) {
+        writeLine(`[CONNECTION LOST — retrying every 5s… reason: ${reason}]`, 'system-msg');
+    }
+}
+
+// ── Input ───────────────────────────────────────────────────
 inputField.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
         const val = inputField.value.trim();
         inputField.value = '';
-
-        if (!val) return;
-
-        processInput(val);
+        if (val) processInput(val);
     }
 });
 
 async function processInput(val) {
     if (state === 'SET_USERNAME') {
-        if (val.length < 1) {
-            writeLine('Username cannot be empty.');
-            return;
-        }
         username = val;
-        state = 'SET_ROOM';
-        writeLine(`> username set to: ${username}`);
-        promptSpan.textContent = "enter room:";
-    } else if (state === 'SET_ROOM') {
-        if (val.length < 1) {
-            writeLine('Room name cannot be empty.');
-            return;
-        }
-        room = val;
-        state = 'CHAT';
-        writeLine(`> joining room: ${room}...`);
+        state    = 'SET_ROOM';
+        writeLine(`> username set to: ${escapeHtml(username)}`);
+        promptSpan.textContent = 'enter room:';
 
-        // Call join API
-        await fetch(`/api/join?username=${encodeURIComponent(username)}&room=${encodeURIComponent(room)}`);
+    } else if (state === 'SET_ROOM') {
+        room  = val;
+        state = 'CHAT';
+        writeLine(`> joining room: ${escapeHtml(room)}…`);
+
+        try {
+            await fetch(`/api/join?username=${encodeURIComponent(username)}&room=${encodeURIComponent(room)}`);
+        } catch (_) { /* server may not be up yet; poll will recover */ }
 
         startPolling();
         promptSpan.textContent = `${username}@${room}:~$`;
+
     } else if (state === 'CHAT') {
-        if (val === '/clear') {
-            outputDiv.innerHTML = '';
-            // Re-add welcome? Nah.
-            return;
-        }
-        if (val === '/exit') {
-            location.reload();
+        if (val === '/clear') { outputDiv.innerHTML = ''; return; }
+        if (val === '/exit')  { stopPolling(); location.reload(); return; }
+        if (val === '/help') {
+            writeLine('Commands: /clear  /exit  /help', 'system-msg');
             return;
         }
 
-        // Send message
-        await fetch('/api/send', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ room, username, text: val })
-        });
-
-        // We don't render immediately; we wait for poll to confirm it (simulates network/consistency)
-        // OR we can optimistic render. Let's wait for poll to simplify.
+        try {
+            const res = await fetch('/api/send', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ room, username, text: val }),
+                signal: AbortSignal.timeout(5000),
+            });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                writeLine(`[ERROR] ${err.error || 'Failed to send'}`, 'system-msg');
+            }
+        } catch (e) {
+            writeLine(`[ERROR] Could not reach server: ${e.message}`, 'system-msg');
+        }
     }
 }
 
-// Focus input on click anywhere
-document.addEventListener('click', () => {
-    inputField.focus();
-});
+// ── Security: escape user-supplied text in HTML contexts ────
+function escapeHtml(str) {
+    return str
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+// ── Misc ────────────────────────────────────────────────────
+document.addEventListener('click', () => inputField.focus());
